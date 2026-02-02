@@ -1,0 +1,611 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Tarus Asset Tracker - Live</title>
+    <!-- Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- Lucide Icons -->
+    <script src="https://unpkg.com/lucide@latest"></script>
+</head>
+<body class="bg-slate-50 text-slate-900">
+    
+    <!-- App Container -->
+    <div id="app">
+        <div class="min-h-screen flex flex-col items-center justify-center p-4 text-slate-400">
+            <div class="animate-spin rounded-full h-10 w-10 border-b-2 border-blue-600 mb-4"></div>
+            <p>Connecting to Tarus Database...</p>
+        </div>
+    </div>
+
+    <!-- Firebase SDKs & Application Logic -->
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInAnonymously, onAuthStateChanged, signInWithCustomToken } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getFirestore, collection, doc, setDoc, onSnapshot, updateDoc, query, orderBy, getDocs } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+        // ==========================================
+        // CONFIGURATION LOGIC
+        // ==========================================
+        
+        // 1. Hardcoded Config (Updated with your correct keys)
+        const hardcodedConfig = {
+            apiKey: "AIzaSyDUvOQIszEKHqIUm6jtGc8zK72Svtu1Mlk",
+            authDomain: "tarus-pc-tracker.firebaseapp.com",
+            projectId: "tarus-pc-tracker",
+            storageBucket: "tarus-pc-tracker.firebasestorage.app",
+            messagingSenderId: "978621860840",
+            appId: "1:978621860840:web:b5168462c1baa2d94e725d",
+            measurementId: "G-R6ZJQ4PJWR"
+        };
+
+        // 2. Check if user has manually fixed it before (Still kept as a backup)
+        const savedConfig = localStorage.getItem('tarus_manual_config');
+        
+        // 3. Determine which to use
+        let finalConfig;
+        if (typeof __firebase_config !== 'undefined') {
+            // Preview Environment
+            finalConfig = JSON.parse(__firebase_config);
+        } else if (savedConfig) {
+            // User manually overrode keys
+            finalConfig = JSON.parse(savedConfig);
+        } else {
+            // Default to the hardcoded keys
+            finalConfig = hardcodedConfig;
+        }
+
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'tarus-default';
+
+        // --- State ---
+        let db;
+        let auth;
+        let currentUser = null;
+        let currentUserName = localStorage.getItem('tarus_user_name') || ""; // Load name from local storage
+        let jobs = [];
+        let searchTerm = "";
+
+        // --- Initialization ---
+        async function initApp() {
+            if (!finalConfig) {
+                renderRepairScreen("Configuration missing.");
+                return;
+            }
+
+            try {
+                const app = initializeApp(finalConfig);
+                auth = getAuth(app);
+                db = getFirestore(app);
+
+                // Auth Flow
+                if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+                    await signInWithCustomToken(auth, __initial_auth_token);
+                } else {
+                    await signInAnonymously(auth);
+                }
+
+                // If auth succeeds, start listener
+                onAuthStateChanged(auth, (user) => {
+                    currentUser = user;
+                    if (user) {
+                        setupRealtimeListener();
+                    }
+                });
+
+            } catch (error) {
+                console.error("Auth Error:", error);
+                
+                if (error.code === 'auth/api-key-not-valid' || error.message.includes('api-key')) {
+                    renderRepairScreen("Security Key Incorrect");
+                } else {
+                     document.getElementById('app').innerHTML = `<div class="min-h-screen flex items-center justify-center p-8 text-red-600 font-bold bg-white text-center">
+                        Authentication Error: ${error.message}
+                        <br><br>
+                        <span class="text-slate-600 font-normal text-sm">
+                        Make sure you enabled <strong>Anonymous Auth</strong> in the Firebase Console:<br>
+                        Build > Authentication > Sign-in method > Anonymous (Enable)
+                        </span>
+                    </div>`;
+                }
+            }
+        }
+
+        // --- Database Logic ---
+        function setupRealtimeListener() {
+            if (!currentUser) return;
+
+            let jobsCollection;
+            
+            if (typeof __firebase_config === 'undefined') {
+                jobsCollection = collection(db, 'tarus_jobs');
+            } else {
+                jobsCollection = collection(db, 'artifacts', appId, 'public', 'data', 'tarus_jobs_v1');
+            }
+
+            onSnapshot(jobsCollection, (snapshot) => {
+                const loadedJobs = [];
+                snapshot.forEach((doc) => {
+                    loadedJobs.push(doc.data());
+                });
+
+                if (loadedJobs.length === 0) {
+                    initializeDefaultData(jobsCollection);
+                } else {
+                    jobs = loadedJobs.sort((a, b) => a.id - b.id);
+                    // Check if we have a name before rendering the main app
+                    if (!currentUserName) {
+                        renderNamePrompt();
+                    } else {
+                        renderApp();
+                    }
+                }
+            }, (error) => {
+                console.error("Error listening to database:", error);
+                let msg = error.message;
+                if (msg.includes("permissions") || msg.includes("Missing or insufficient permissions")) {
+                    msg = `
+                        <strong>Permission Denied.</strong><br><br>
+                        1. Go to Firebase Console > Build > Firestore Database > <strong>Rules</strong>.<br>
+                        2. Change <code>allow read, write: if false;</code> to <code>allow read, write: if true;</code><br>
+                        3. Click <strong>Publish</strong>.
+                    `;
+                }
+                document.getElementById('app').innerHTML = `<div class="min-h-screen flex flex-col items-center justify-center p-8 text-center"><div class="text-red-600 font-bold text-xl mb-4">Database Connection Failed</div><div class="bg-red-50 p-4 rounded text-left text-sm font-mono text-red-800">${msg}</div></div>`;
+            });
+        }
+
+        async function initializeDefaultData(collectionRef) {
+            console.log("Initializing database with default jobs...");
+            const batch = [];
+            for (let i = 0; i < 22; i++) {
+                const jobId = 5001 + i;
+                const newJob = {
+                    id: jobId,
+                    hasPC: false,
+                    hasMount: false,
+                    holder: 'Service Tech',
+                    timestamp: Date.now(),
+                    lastUpdatedBy: 'System',
+                    lastUpdatedTimestamp: Date.now()
+                };
+                
+                let docRef;
+                if (typeof __firebase_config === 'undefined') {
+                    docRef = doc(db, 'tarus_jobs', jobId.toString());
+                } else {
+                    docRef = doc(db, 'artifacts', appId, 'public', 'data', 'tarus_jobs_v1', jobId.toString());
+                }
+                
+                await setDoc(docRef, newJob);
+            }
+        }
+
+        // --- Actions ---
+        window.toggleItem = async (id, field, currentValue) => {
+            if (!currentUser) return;
+            let docRef;
+            if (typeof __firebase_config === 'undefined') {
+                docRef = doc(db, 'tarus_jobs', id.toString());
+            } else {
+                docRef = doc(db, 'artifacts', appId, 'public', 'data', 'tarus_jobs_v1', id.toString());
+            }
+            // Update item + add audit trail
+            await updateDoc(docRef, { 
+                [field]: !currentValue,
+                lastUpdatedBy: currentUserName,
+                lastUpdatedTimestamp: Date.now()
+            });
+        };
+
+        window.advanceCustody = async (id, currentHolder) => {
+            if (!currentUser) return;
+            let nextHolder = currentHolder;
+            if (currentHolder === 'Service Tech') nextHolder = 'Vince';
+            else if (currentHolder === 'Vince') nextHolder = 'Zack';
+
+            let docRef;
+            if (typeof __firebase_config === 'undefined') {
+                docRef = doc(db, 'tarus_jobs', id.toString());
+            } else {
+                docRef = doc(db, 'artifacts', appId, 'public', 'data', 'tarus_jobs_v1', id.toString());
+            }
+            await updateDoc(docRef, { 
+                holder: nextHolder,
+                lastUpdatedBy: currentUserName,
+                lastUpdatedTimestamp: Date.now()
+            });
+        };
+
+        window.revertCustody = async (id, currentHolder) => {
+            if (!currentUser) return;
+            let prevHolder = currentHolder;
+            if (currentHolder === 'Zack') prevHolder = 'Vince';
+            else if (currentHolder === 'Vince') prevHolder = 'Service Tech';
+
+            let docRef;
+            if (typeof __firebase_config === 'undefined') {
+                docRef = doc(db, 'tarus_jobs', id.toString());
+            } else {
+                docRef = doc(db, 'artifacts', appId, 'public', 'data', 'tarus_jobs_v1', id.toString());
+            }
+
+            // CLEAN UNDO LOGIC:
+            // If we are going back to the start (Service Tech), wipe the signature.
+            if (prevHolder === 'Service Tech') {
+                await updateDoc(docRef, { 
+                    holder: prevHolder,
+                    lastUpdatedBy: "", // Clear Name
+                    lastUpdatedTimestamp: null // Clear Time
+                });
+            } else {
+                // Otherwise (e.g. Zack -> Vince), keep the signature to show who moved it back.
+                await updateDoc(docRef, { 
+                    holder: prevHolder,
+                    lastUpdatedBy: currentUserName,
+                    lastUpdatedTimestamp: Date.now()
+                });
+            }
+        };
+
+        window.updateSearch = (value) => {
+            searchTerm = value.toLowerCase();
+            renderApp();
+        };
+
+        // --- User Identity ---
+        window.saveUserName = () => {
+            const nameInput = document.getElementById('userNameInput').value.trim();
+            if (nameInput) {
+                currentUserName = nameInput;
+                localStorage.setItem('tarus_user_name', nameInput);
+                renderApp();
+            }
+        };
+        
+        window.changeUser = () => {
+            renderNamePrompt(true);
+        };
+
+        window.saveManualConfig = () => {
+            const input = document.getElementById('configInput').value;
+            try {
+                let jsonString = input;
+                if (input.includes('=')) {
+                    jsonString = input.substring(input.indexOf('=') + 1);
+                }
+                if (jsonString.trim().endsWith(';')) {
+                    jsonString = jsonString.trim().slice(0, -1);
+                }
+                const configObj = new Function("return " + jsonString)();
+                if (!configObj.apiKey) throw new Error("Missing apiKey");
+                
+                localStorage.setItem('tarus_manual_config', JSON.stringify(configObj));
+                location.reload();
+            } catch (e) {
+                alert("Could not read configuration. Please paste the code exactly as shown in Firebase.");
+            }
+        };
+
+        window.clearManualConfig = () => {
+            if (confirm("⚠️ RESET CONNECTION?\n\nThis will disconnect the database. You will have to PASTE YOUR KEYS AGAIN to reconnect.\n\nAre you sure you want to do this?")) {
+                localStorage.removeItem('tarus_manual_config');
+                location.reload();
+            }
+        };
+
+        // --- Screens ---
+
+        function renderNamePrompt(isEdit = false) {
+            const app = document.getElementById('app');
+            app.innerHTML = `
+                <div class="min-h-screen bg-slate-100 flex items-center justify-center p-4 font-sans">
+                    <div class="bg-white max-w-md w-full p-8 rounded-xl shadow-lg border border-slate-200 text-center">
+                        <div class="mx-auto bg-blue-100 p-3 rounded-full w-16 h-16 flex items-center justify-center text-blue-600 mb-6">
+                            <i data-lucide="user" class="w-8 h-8"></i>
+                        </div>
+                        <h1 class="text-2xl font-bold text-slate-800 mb-2">${isEdit ? 'Change Name' : 'Welcome!'}</h1>
+                        <p class="text-slate-600 mb-6">
+                            Please enter your name (or initials).<br>
+                            <span class="text-xs text-slate-400">This will appear in the log when you update items.</span>
+                        </p>
+                        
+                        <input type="text" id="userNameInput" 
+                            class="w-full p-3 border border-slate-300 rounded-lg mb-4 text-center text-lg focus:ring-2 focus:ring-blue-500 outline-none" 
+                            placeholder="e.g. Chris, Vince, Zack"
+                            value="${currentUserName}"
+                            onkeydown="if(event.key === 'Enter') saveUserName()"
+                        >
+                        
+                        <button onclick="saveUserName()" class="w-full bg-blue-600 hover:bg-blue-700 text-white font-bold py-3 rounded-lg transition-colors">
+                            Continue to Tracker
+                        </button>
+                    </div>
+                </div>
+            `;
+            lucide.createIcons();
+            setTimeout(() => document.getElementById('userNameInput').focus(), 100);
+        }
+
+        function renderRepairScreen(reason) {
+             const app = document.getElementById('app');
+            app.innerHTML = `
+                <div class="min-h-screen bg-slate-100 flex items-center justify-center p-4 font-sans">
+                    <div class="bg-white max-w-2xl w-full p-8 rounded-xl shadow-lg border border-red-200">
+                        <div class="flex items-center gap-3 mb-6 border-b border-slate-100 pb-4">
+                            <div class="bg-red-100 p-2 rounded-lg text-red-600">
+                                <i data-lucide="alert-triangle" class="w-6 h-6"></i>
+                            </div>
+                            <div>
+                                <h1 class="text-2xl font-bold text-slate-800">Connection Repair Needed</h1>
+                                <p class="text-red-500 font-medium text-sm">${reason}</p>
+                            </div>
+                        </div>
+                        
+                        <p class="text-slate-600 mb-4">
+                            The saved security key appears to be incorrect (or it may have changed). 
+                            Please copy the <strong>firebaseConfig</strong> code from your Firebase Console and paste it below.
+                        </p>
+
+                        <textarea id="configInput" rows="10" class="w-full p-4 font-mono text-xs bg-slate-50 border border-slate-300 rounded-lg mb-4 focus:ring-2 focus:ring-blue-500 outline-none" placeholder='const firebaseConfig = {
+  apiKey: "...",
+  authDomain: "...",
+  ...
+};'></textarea>
+
+                        <div class="flex gap-4">
+                            <button onclick="saveManualConfig()" class="bg-blue-600 hover:bg-blue-700 text-white font-bold py-2 px-6 rounded-lg transition-colors">
+                                Save & Restart App
+                            </button>
+                            <a href="https://console.firebase.google.com" target="_blank" class="flex items-center justify-center text-blue-600 hover:text-blue-800 font-medium px-4">
+                                Open Firebase Console
+                                <i data-lucide="external-link" class="w-4 h-4 ml-2"></i>
+                            </a>
+                        </div>
+                    </div>
+                </div>
+            `;
+            lucide.createIcons();
+        }
+
+        function getStatusColor(holder) {
+            switch(holder) {
+                case 'Service Tech': return 'bg-gray-100 text-gray-600 border-gray-200';
+                case 'Vince': return 'bg-amber-50 text-amber-700 border-amber-200';
+                case 'Zack': return 'bg-emerald-50 text-emerald-700 border-emerald-200';
+                default: return 'bg-gray-100';
+            }
+        }
+
+        function getHolderLabel(holder) {
+            if (holder === 'Vince') return 'Vince (EE)';
+            if (holder === 'Zack') return 'Zack (IT)';
+            return holder;
+        }
+
+        function formatTime(timestamp) {
+            if (!timestamp) return '';
+            const date = new Date(timestamp);
+            return date.toLocaleDateString() + ' ' + date.toLocaleTimeString([], {hour: '2-digit', minute:'2-digit'});
+        }
+
+        function renderApp() {
+            const app = document.getElementById('app');
+            if (!app) return;
+            
+            const stats = {
+                total: jobs.length,
+                withTech: jobs.filter(j => j.holder === 'Service Tech').length,
+                withVince: jobs.filter(j => j.holder === 'Vince').length,
+                withZack: jobs.filter(j => j.holder === 'Zack').length,
+            };
+
+            const filteredJobs = jobs.filter(job => 
+                job.id.toString().includes(searchTerm) || 
+                job.holder.toLowerCase().includes(searchTerm)
+            );
+
+            app.innerHTML = `
+                <div class="min-h-screen bg-slate-50 text-slate-900 font-sans p-4 md:p-8">
+                    <div class="max-w-6xl mx-auto">
+                        
+                        <!-- Header -->
+                        <div class="mb-8 flex flex-col md:flex-row md:items-center justify-between gap-4">
+                            <div>
+                                <h1 class="text-2xl md:text-3xl font-bold text-slate-800 flex items-center gap-3">
+                                    <i data-lucide="monitor" class="text-blue-600"></i>
+                                    Tarus Internal Tracker
+                                    <span class="hidden md:inline text-slate-400 text-lg font-normal">| Ford PC Retrofit</span>
+                                </h1>
+                                <p class="text-slate-500 mt-2">
+                                    Tracking returns for Job# 5001 through 5022. Service Tech → Vince (EE) → Zack (IT).
+                                </p>
+                            </div>
+                            <div class="flex items-center gap-4">
+                                <!-- User Profile Badge -->
+                                <button onclick="changeUser()" class="flex items-center gap-2 bg-white border border-slate-200 rounded-full px-4 py-2 hover:bg-slate-50 transition shadow-sm group">
+                                    <div class="w-6 h-6 rounded-full bg-blue-100 text-blue-600 flex items-center justify-center">
+                                        <i data-lucide="user" class="w-4 h-4"></i>
+                                    </div>
+                                    <span class="text-sm font-medium text-slate-700">${currentUserName}</span>
+                                    <i data-lucide="edit-2" class="w-3 h-3 text-slate-300 group-hover:text-slate-500"></i>
+                                </button>
+                                
+                                <span class="hidden md:flex text-xs bg-green-100 text-green-700 px-2 py-1 rounded-full items-center gap-1">
+                                    <span class="relative flex h-2 w-2">
+                                      <span class="animate-ping absolute inline-flex h-full w-full rounded-full bg-green-400 opacity-75"></span>
+                                      <span class="relative inline-flex rounded-full h-2 w-2 bg-green-500"></span>
+                                    </span>
+                                    Live
+                                </span>
+                                <button onclick="clearManualConfig()" class="text-xs text-slate-300 hover:text-red-500 underline ml-2" title="Reset Connection Keys">Reset Keys</button>
+                            </div>
+                        </div>
+
+                        <!-- Dashboard Stats -->
+                        <div class="grid grid-cols-1 md:grid-cols-4 gap-4 mb-8">
+                            <!-- Total -->
+                            <div class="bg-white p-4 rounded-xl border border-slate-200 shadow-sm flex items-center justify-between">
+                                <div>
+                                    <p class="text-xs font-bold text-slate-400 uppercase tracking-wider">Total Units</p>
+                                    <p class="text-3xl font-bold text-slate-800">${stats.total}</p>
+                                </div>
+                                <div class="p-3 bg-blue-50 rounded-full text-blue-600">
+                                    <i data-lucide="box"></i>
+                                </div>
+                            </div>
+                            
+                            <!-- Techs -->
+                            <div class="bg-white p-4 rounded-xl border border-slate-200 shadow-sm flex items-center justify-between">
+                                <div>
+                                    <p class="text-xs font-bold text-slate-400 uppercase tracking-wider">With Service Techs</p>
+                                    <p class="text-3xl font-bold text-gray-600">${stats.withTech}</p>
+                                </div>
+                                <div class="p-3 bg-gray-100 rounded-full text-gray-500">
+                                    <i data-lucide="wrench"></i>
+                                </div>
+                            </div>
+
+                            <!-- Vince -->
+                            <div class="bg-white p-4 rounded-xl border border-slate-200 shadow-sm flex items-center justify-between ring-2 ring-amber-100">
+                                <div>
+                                    <p class="text-xs font-bold text-amber-600 uppercase tracking-wider">Vince (EE)</p>
+                                    <p class="text-3xl font-bold text-amber-700">${stats.withVince}</p>
+                                </div>
+                                <div class="p-3 bg-amber-50 rounded-full text-amber-600">
+                                    <i data-lucide="zap"></i>
+                                </div>
+                            </div>
+
+                            <!-- Zack -->
+                            <div class="bg-white p-4 rounded-xl border border-slate-200 shadow-sm flex items-center justify-between ring-2 ring-emerald-100">
+                                <div>
+                                    <p class="text-xs font-bold text-emerald-600 uppercase tracking-wider">Completed (IT)</p>
+                                    <p class="text-3xl font-bold text-emerald-700">${stats.withZack}</p>
+                                </div>
+                                <div class="p-3 bg-emerald-50 rounded-full text-emerald-600">
+                                    <i data-lucide="server"></i>
+                                </div>
+                            </div>
+                        </div>
+
+                        <!-- Main List -->
+                        <div class="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+                            
+                            <!-- Toolbar -->
+                            <div class="p-4 border-b border-slate-200 flex flex-col md:flex-row justify-between items-center gap-4">
+                                <h2 className="text-lg font-semibold text-slate-700">Unit Status List</h2>
+                                <div class="relative w-full md:w-64">
+                                    <i data-lucide="search" class="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 w-4 h-4"></i>
+                                    <input 
+                                        type="text" 
+                                        placeholder="Search Job #..." 
+                                        class="w-full pl-10 pr-4 py-2 border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent text-sm"
+                                        oninput="updateSearch(this.value)"
+                                    />
+                                </div>
+                            </div>
+
+                            <!-- Table Header -->
+                            <div class="hidden md:grid grid-cols-12 gap-4 p-4 bg-slate-50 border-b border-slate-200 text-xs font-bold text-slate-500 uppercase tracking-wider">
+                                <div class="col-span-1">Job #</div>
+                                <div class="col-span-3">Inventory Check</div>
+                                <div class="col-span-4">Current Location</div>
+                                <div class="col-span-4 text-right md:text-left">Actions</div>
+                            </div>
+
+                            <!-- Table Rows -->
+                            <div class="divide-y divide-slate-100">
+                                ${filteredJobs.map(job => `
+                                    <div class="grid grid-cols-12 gap-4 p-4 items-center transition-colors hover:bg-slate-50 ${job.holder === 'Zack' ? 'bg-slate-50/50' : ''}">
+                                        
+                                        <!-- Job Number -->
+                                        <div class="col-span-12 md:col-span-1 font-mono font-bold text-slate-700 flex justify-between md:block">
+                                            <span class="md:hidden text-slate-400 font-normal text-xs uppercase">Job #</span>
+                                            ${job.id}
+                                        </div>
+
+                                        <!-- Inventory Checkboxes -->
+                                        <div class="col-span-12 md:col-span-3 flex gap-3">
+                                            <button 
+                                                onclick="toggleItem(${job.id}, 'hasPC', ${job.hasPC})"
+                                                class="flex items-center gap-2 text-sm px-3 py-1.5 rounded border transition-colors ${job.hasPC ? 'bg-blue-50 border-blue-200 text-blue-700 font-bold' : 'bg-white border-slate-200 text-slate-400 hover:border-slate-300'}"
+                                            >
+                                                ${job.hasPC ? '<i data-lucide="check-circle" class="w-4 h-4"></i>' : '<div class="w-4 h-4 rounded-full border-2 border-slate-300"></div>'}
+                                                PC
+                                            </button>
+                                            <button 
+                                                onclick="toggleItem(${job.id}, 'hasMount', ${job.hasMount})"
+                                                class="flex items-center gap-2 text-sm px-3 py-1.5 rounded border transition-colors ${job.hasMount ? 'bg-blue-50 border-blue-200 text-blue-700 font-bold' : 'bg-white border-slate-200 text-slate-400 hover:border-slate-300'}"
+                                            >
+                                                ${job.hasMount ? '<i data-lucide="check-circle" class="w-4 h-4"></i>' : '<div class="w-4 h-4 rounded-full border-2 border-slate-300"></div>'}
+                                                Mount
+                                            </button>
+                                        </div>
+
+                                        <!-- Status -->
+                                        <div class="col-span-12 md:col-span-4">
+                                            <div class="inline-flex items-center gap-2 px-3 py-1.5 rounded-full text-xs font-bold uppercase border ${getStatusColor(job.holder)}">
+                                                <i data-lucide="${job.holder === 'Service Tech' ? 'wrench' : job.holder === 'Vince' ? 'zap' : 'server'}" class="w-3 h-3"></i>
+                                                ${job.holder === 'Zack' ? 'With IT (Complete)' : `With ${getHolderLabel(job.holder)}`}
+                                            </div>
+                                            <!-- Last Updated By info -->
+                                            ${job.lastUpdatedBy ? `
+                                                <div class="text-xs text-slate-400 mt-1.5 ml-1 flex items-center gap-1">
+                                                    <i data-lucide="clock" class="w-3 h-3 opacity-50"></i>
+                                                    ${job.lastUpdatedBy} • ${formatTime(job.lastUpdatedTimestamp)}
+                                                </div>
+                                            ` : ''}
+                                        </div>
+
+                                        <!-- Actions -->
+                                        <div class="col-span-12 md:col-span-4 flex items-center gap-2 pt-2 md:pt-0 border-t md:border-t-0 border-slate-100">
+                                            ${job.holder !== 'Zack' ? `
+                                                <button
+                                                    onclick="advanceCustody(${job.id}, '${job.holder}')"
+                                                    class="flex-1 md:flex-none flex items-center justify-center gap-2 bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold uppercase tracking-wide px-4 py-2 rounded-lg transition-colors shadow-sm"
+                                                >
+                                                    Give to ${job.holder === 'Service Tech' ? 'Vince' : 'Zack'}
+                                                    <i data-lucide="arrow-right" class="w-4 h-4"></i>
+                                                </button>
+                                            ` : `
+                                                <span class="text-emerald-600 text-sm font-bold flex items-center gap-1">
+                                                    <i data-lucide="check-circle" class="w-5 h-5"></i> All Done
+                                                </span>
+                                            `}
+
+                                            ${job.holder !== 'Service Tech' ? `
+                                                <button
+                                                    onclick="revertCustody(${job.id}, '${job.holder}')"
+                                                    class="p-2 text-slate-400 hover:text-slate-600 hover:bg-slate-100 rounded-lg transition-colors"
+                                                    title="Undo status change"
+                                                >
+                                                    <i data-lucide="rotate-ccw" class="w-4 h-4"></i>
+                                                </button>
+                                            ` : ''}
+                                        </div>
+
+                                    </div>
+                                `).join('')}
+
+                                ${filteredJobs.length === 0 ? `
+                                    <div class="p-12 text-center text-slate-400">
+                                        <i data-lucide="search" class="w-12 h-12 mx-auto mb-3 opacity-20"></i>
+                                        <p>No jobs found matching "${searchTerm}"</p>
+                                    </div>
+                                ` : ''}
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            `;
+            
+            // Re-initialize icons after DOM update
+            lucide.createIcons();
+        }
+
+        // Run Init
+        initApp();
+    </script>
+</body>
+</html>
